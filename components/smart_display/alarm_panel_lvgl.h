@@ -23,8 +23,14 @@ struct AlarmPad {
   std::string code, entity;
   uint16_t note=0;      // a line in place of "Enter code" (Wrong code, Nothing changed), 0 for none
   uint32_t note_at=0, shake_at=0;
+  // Fork (c5ccc0ab): the keypad the entry delay opens by itself, not one a finger opened, closes after a while so it
+  // never lingers; auto_opened_at is when it opened or was last typed on.
+  bool auto_opened=false;
+  uint32_t auto_opened_at=0;
 };
 SD_GLOBAL AlarmPad alarm_pad;
+// Fork (c5ccc0ab): how long a keypad that opened by itself stays before the screen goes back to its page.
+inline constexpr uint32_t ALARM_AUTO_DISMISS_MS=5*60*1000;
 inline alarm_panel::Attempt alarm_attempt;
 SD_GLOBAL std::string alarm_attempt_entity;
 inline alarm_panel::Lockout alarm_lock;
@@ -109,7 +115,7 @@ inline bool alarm_red=false;
 inline bool alarm_keypad_first(const Tile &t);
 // A code leaves no copy behind: the bytes are overwritten before the string lets them go.
 inline void alarm_wipe(std::string &code){for(char &c:code)c='\0';code.clear();}
-inline void alarm_close_pad(){alarm_wipe(alarm_pad.code);alarm_pad.open=false;alarm_pad.note=0;}
+inline void alarm_close_pad(){alarm_wipe(alarm_pad.code);alarm_pad.open=false;alarm_pad.note=0;alarm_pad.auto_opened=false;}
 inline void alarm_save_lock(){
   AlarmSaved saved{alarm_lock.failures,alarm_lock.remaining_s(esphome::millis())};
   alarm_preference.save(&saved);
@@ -181,6 +187,7 @@ inline void alarm_choose(Tile &t,unsigned mode){
   if(needs_code(codes,mode)){
     if(!code_typable(codes)){alarm_card_note=txt::alarm_letters;alarm_card_note_at=esphome::millis();redraw_detail();return;}
     alarm_wipe(alarm_pad.code);alarm_pad.open=true;alarm_pad.mode=mode;alarm_pad.note=0;alarm_pad.entity=t.entity;
+    alarm_pad.auto_opened=false;  // fork (c5ccc0ab): a finger opened it, so it is never closed by the clock
     redraw_detail();
     return;
   }
@@ -557,6 +564,14 @@ inline void alarm_state_arrived(unsigned index,const std::string &before){
   if(!enabled||!model.ready())return;
   // A screen left out on the Events page (the app's alarm_screens) stays quiet: every tile of the panel says so.
   if(t.alarm_quiet)return;
+  // Fork (4a0bf1ac): an alarm going off wakes the screen on the page it shows, without its card or keypad; the entry
+  // delay (pending) still opens them, and the card opened by hand is unchanged.
+  if(t.state=="triggered"){
+    for(size_t i=0;i<index;++i)if(model.tiles[i].entity==t.entity)return;
+    ESP_LOGI("alarm","%s is triggered: the screen wakes on its page",t.entity.c_str());
+    if(alarm_wake)alarm_wake();
+    return;
+  }
   // A panel on several tiles gets a state message per tile: the first of them wakes the screen, once.
   for(size_t i=0;i<index;++i)if(model.tiles[i].entity==t.entity)return;
   ESP_LOGI("alarm","%s is %s: the screen wakes with its card",t.entity.c_str(),t.state.c_str());
@@ -567,6 +582,7 @@ inline void alarm_state_arrived(unsigned index,const std::string &before){
   alarm_pad.entity=t.entity;
   if(alarm_panel::needs_code(codes,alarm_panel::DISARM)&&alarm_panel::code_typable(codes)&&!alarm_pad.open){
     alarm_pad.open=true;alarm_pad.mode=alarm_panel::DISARM;alarm_pad.note=0;alarm_wipe(alarm_pad.code);
+    alarm_pad.auto_opened=true;alarm_pad.auto_opened_at=esphome::millis();  // fork (c5ccc0ab): the clock starts
   }
   active_index=(int)index;
   show_detail(index);
@@ -588,6 +604,9 @@ inline void alarm_tick(){
   const bool locked=alarm_lock.locked(now);
   if(was_locked&&!locked)alarm_save_lock();
   was_locked=locked;
+  // Fork (c5ccc0ab): a keypad the entry delay opened by itself closes five minutes after it opened or was last typed
+  // on, and the screen goes back to the page it showed. One opened by hand has auto_opened false and stays.
+  if(alarm_pad.auto_opened&&alarm_pad_open()&&(uint32_t)(now-alarm_pad.auto_opened_at)>=ALARM_AUTO_DISMISS_MS)hide_detail();
 #if LV_USE_ARC
   if(alarm_ring&&detail_index<model.count){
     const auto &t=model.tiles[detail_index];
@@ -605,6 +624,7 @@ inline void alarm_command(int cmd){
     if(!alarm_pad.open||alarm_lock.locked(now)||alarm_attempt.active||alarm_pad.code.size()>=alarm_panel::CODE_MAX)return;
     if(!screen_input::touch_guard.accept_repeat(now,300+cmd))return;
     alarm_pad.code+=(char)('0'+cmd-ALARM_DIGIT_FIRST);alarm_pad.note=0;
+    if(alarm_pad.auto_opened)alarm_pad.auto_opened_at=now;  // fork (c5ccc0ab): typing restarts the clock
     // The dots follow the finger at once; a fifth digit makes the row longer, so it is drawn again.
     alarm_draw_dots(alarm_keypad_layout);
     alarm_keys_state();
